@@ -173,6 +173,9 @@ class CAN_Network(object):
         except can.CanOperationError:
             return self.recvd_controls
         while recv_msg is not None:
+            if getattr(recv_msg, "is_error_frame", False) or recv_msg.arbitration_id in (0x7FE, 0x7FF):
+                recv_msg = self.bus.recv(timeout=0)
+                continue
             data = self.db.decode_message(recv_msg.arbitration_id, recv_msg.data)
 
             try:
