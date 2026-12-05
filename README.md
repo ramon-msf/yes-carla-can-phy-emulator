@@ -1,21 +1,322 @@
-# Artefatos da arquitetura veicular de referência
+# Yes, CARLA CAN — ISO 11898-1 Physical Layer & Fault Confinement Extension
 
-## Conteúdo
-- `vehicle-reference-model.drawio`: diagrama editável no diagrams.net.
-- `vehicle-reference-model.json`: especificação neutra dos ativos, tipos e relacionamentos.
+**Yes, CARLA CAN** is an automotive cybersecurity experimentation platform that extends the [CARLA](https://carla.org/) driving simulator with a virtual [CAN bus](https://en.wikipedia.org/wiki/CAN_bus). This extended repository introduces a **bit-level ISO 11898-1 CAN physical and lower data-link layer emulator** written in Rust (`phy-emulator/`) alongside a **Fault-Confinement Physical Layer Intrusion Detection System** (`defense/phy_error_detector.py`).
 
-## Modelo definido
-Dois domínios funcionais (Powertrain e Body), cinco ECUs, duas redes CAN e uma Central Gateway ECU.
+It enables realistic physical-layer attack and defense experiments—such as silent *Bus-Off* attacks, dominant bit-error injection, and *wired-AND* in-band collisions—against a simulated vehicle network without any dedicated hardware or modifications to the CARLA engine.
 
-## Importante: estado de compatibilidade
-O JSON fornecido é uma **especificação intermediária da arquitetura**, não é declarado como arquivo MAL/VehicleLang pronto para importação no AutoTARA. O formato de importação precisa ser produzido/validado pelo conversor e pelo esquema exato da versão local do AutoTARA. Não renomear este JSON para `.mal` ou `langgraph.json`.
+> **Upstream Note:** The original documentation, installation guides, and baseline experiments of **Yes, CARLA CAN** (accepted at SBRC 2026) are preserved in [`docs/README_UPSTREAM.md`](docs/README_UPSTREAM.md).
 
-## Tipos VehicleLang a validar
-- `ECU`
-- `CANNetwork`
-- `GatewayECU`
+---
 
-## Limites do modelo
-A arquitetura é genérica, não representa um veículo comercial específico. Os relacionamentos são lógicos. Não são modelados meio físico CAN, arbitragem, temporização elétrica, error frames ou transições para bus-off.
+## Architecture Overview
 
-A `Central Gateway ECU` do modelo veicular não deve ser confundida com `can-gw` do Linux, que encaminha quadros entre interfaces virtuais no laboratório YES CARLA CAN.
+The baseline platform architecture and its hybrid physical-layer extension are illustrated below:
+
+<p align="center">
+  <img src="images/yes-we-can-architecture.png" alt="Yes, CARLA CAN — baseline architecture overview">
+</p>
+
+Because the standard Linux SocketCAN subsystem (`vcan0` / `vcan1`) exchanges abstract logical frames (`struct can_frame`), it omits physical signaling mechanics defined by **ISO 11898-1**, including bit-by-bit *wired-AND* arbitration, dynamic *bit stuffing*, `CRC-15` calculation, and fault confinement state machines (`TEC`/`REC` $\rightarrow$ `Error Active`, `Error Passive`, and `Bus-Off`).
+
+To bridge this gap, the **`can_phy_bridge`** co-processor intercepts traffic between the vehicle network (`vcan0`) and the attack/control interface (`vcan1`):
+
+```text
+[CARLA + can_network.py] <---> vcan0 <---> [can_phy_bridge (Rust)] <---> vcan1 <--- [Attacker / Control]
+                                 |                   |
+                                 v                   +--> ID == 0x7FF: Physical Control Plane (Out-of-Band)
+                      [phy_error_detector.py]        +--> ID != 0x7FF: Data Plane (Wired-AND Arbitration)
+                           (--export2csv)
+```
+
+The platform is composed of the following modules:
+
+- **Physical Layer Emulator & SocketCAN Bridge (`phy-emulator/`, Rust)** — serializes frames into ISO 11898-1 bitstreams (`SOF`, 11-bit ID, `DLC`, Payload, `CRC-15`, stuff bits, `EOF`), arbitrates simultaneous transmissions via *wired-AND* logic, injects targeted dominant bit errors, tracks `TEC`/`REC` counters, and emits standard SocketCAN error frames (`CAN_ERR_FLAG`).
+- **Physical Layer Intrusion Detection System (`defense/phy_error_detector.py`)** — monitors `vcan0` in real time for physical bit-error bursts, collision bit positions, `TEC` fault-confinement transitions (`Error Active` $\rightarrow$ `Error Passive` $\rightarrow$ `Bus-Off`), and periodic DBC silence timeouts (*Silence Timeout*), exporting telemetry metrics to CSV.
+- **Virtual CAN Buses (`vcan0` & `vcan1`)** — kernel-level virtual interfaces isolated from kernel-level `cangw` forwarding (`cangw -F`) so that all cross-bus traffic undergoes physical-layer arbitration.
+- **CAN DBC Network Configuration (`data/carla.dbc`)** — defines message IDs, signal encoding, and transmission periods (`GenMsgCycleTime`) used across the vehicle nodes and the physical IDS.
+- **CARLA Client & Vehicle Controls (`CARLA_client_module.py`, `vehicle_controls_module.py`, `can_network/network.py`)** — spawns the ego vehicle and sensors in CARLA 0.9.15 and handles non-blocking SocketCAN I/O resilient to physical error frames.
+- **Cyberattacks & Baseline IDS (`cyberattacks_module.py`, `intrusion_detection_module.py`)** — executes native spoofing, fuzzy, and DoS attacks (now subject to physical-layer arbitration on `vcan1`) alongside statistical timing detection.
+
+---
+
+## Interface Mapping and Reserved Signals
+
+To separate normal vehicle traffic, in-band attacks, out-of-band physical fault injection, and diagnostic telemetry without altering the `struct can_frame` ABI, the bridge enforces the following channel and identifier mapping:
+
+| Channel / CAN ID | Direction | Plane / Role | Payload / Frame Specification |
+| :--- | :--- | :--- | :--- |
+| **`vcan0`** | Bidirectional | Main Vehicle Bus | Periodic DBC traffic (`0x600`–`0x60D`), physical *Error Frames*, and diagnostic telemetry. |
+| **`vcan1` (`ID != 0x7FF`)** | `vcan1` $\rightarrow$ `vcan0` | In-Band Attack Data Plane | Standard CAN frames from `cyberattacks_module.py`. Contends bit-by-bit via *wired-AND* arbitration before reaching `vcan0`. |
+| **`vcan1` (`ID == 0x7FF`)** | `vcan1` $\rightarrow$ Bridge | Out-of-Band Physical Control | 5-byte fault-injection command: `[enable, target_id_hi, target_id_lo, start_bit, bit_count]`. Consumed internally by the bridge without leaking onto `vcan0`. |
+| **`vcan0` (`ID == 0x7FE`)** | Bridge $\rightarrow$ IDS | Physical Diagnostic Telemetry | 4-byte state snapshot: `[event_type, bit_position, tec_value, is_error_passive]`. |
+| **`vcan0` (`CAN_ERR_FLAG`)** | Bridge $\rightarrow$ IDS | Standard SocketCAN Error Frames | `0x2000000C` (Bit/Protocol Error), `0x20000040` (Controller *Bus-Off*), `0x20000100` (Controller Restarted after $128 \times 11$ recessive bits). |
+
+---
+
+## Repository Organization
+
+```text
+yes-carla-can/
+│
+├── 0_install_dependencies.sh       # Installs system, Conda, and CARLA 0.9.15 dependencies
+├── 1_up_environment.sh             # Sets up vcan interfaces, CARLA server, and core modules
+├── 2_down_environment.sh           # Cleanly stops all simulation processes and vcan interfaces
+│
+├── CARLA_client_module.py          # Connects to CARLA, spawns ego vehicle and sensors
+├── vehicle_controls_module.py      # Translates keyboard inputs into CAN frames on vcan0
+├── cyberattacks_module.py          # CLI entry point for injecting attack traffic onto vcan1/vcan0
+├── intrusion_detection_module.py   # CLI entry point for statistical timing IDS
+│
+├── phy-emulator/                   # Rust ISO 11898-1 physical layer emulator & SocketCAN bridge
+│   ├── Cargo.toml                  #   Rust crate manifest and dependencies
+│   ├── Cargo.lock                  #   Pinned dependency versions for reproducible builds
+│   ├── src/
+│   │   ├── lib.rs                  #   Library exports
+│   │   ├── frame_codec.rs          #   ISO 11898-1 bitstream serializer, CRC-15, and bit stuffing
+│   │   ├── virtual_bus.rs          #   Wired-AND arbitration, fault injection, TEC/REC state machine
+│   │   ├── socketcan_raw.rs        #   Raw Linux SocketCAN FFI bindings (CAN_RAW_ERR_FILTER)
+│   │   └── bin/
+│   │       ├── can_phy_bridge.rs   #   Real-time physical bridge binary (vcan0 <-> vcan1)
+│   │       └── inspect_phy_frame.rs#   Static and --live physical bitstream anatomy inspector
+│   └── examples/
+│       ├── inspect_frame.rs        #   Standalone bitstream encoding example
+│       └── simulate_bus_off.rs     #   Standalone TEC escalation & Bus-Off simulation example
+│
+├── defense/                        # Intrusion Detection System implementations
+│   ├── phy_error_detector.py       #   Physical-layer fault-confinement IDS (--export2csv)
+│   └── id_time_intrusion_detection.py # Statistical inter-arrival time detector
+│
+├── attacks/                        # Native CAN attack implementations
+│   ├── denial_of_service.py        #   DoS flooding attack
+│   └── reverse_engineering.py      #   Feature spoofing via reverse-engineered CAN IDs
+│
+├── can_network/                    # CAN network abstraction layer
+│   ├── dbc.py                      #   DBC loading, validation, and message definitions
+│   └── network.py                  #   Non-blocking SocketCAN interface resilient to error frames
+│
+├── gui/                            # Graphical interface components (HUD, camera, Dash display)
+├── sensors/                        # CARLA sensor wrappers (collision, GNSS, IMU, lane, radar)
+├── data/                           # DBC schema (carla.dbc) and traffic log parsers
+├── tests/                          # Automated unit test suite (pytest)
+├── docs/                           # Extended documentation and upstream README
+├── images/                         # Architecture and demonstration figures
+└── carla-0-9-15/                   # CARLA 0.9.15 simulator installation
+```
+
+---
+
+## README Structure
+
+This README is organized as follows:
+
+- [**Considered Badges**](#considered-badges): evaluation criteria targeted by this artifact.
+- [**Basic Information & Dependencies**](#basic-information--dependencies): hardware, OS, Python, and Rust toolchain requirements.
+- [**Installation**](#installation): setting up the baseline environment and compiling the Rust physical emulator.
+- [**How to Run**](#how-to-run): step-by-step instructions to start the virtual buses, physical bridge, CARLA simulator, and physical IDS.
+- [**Validation Tools and Experiments**](#validation-tools-and-experiments): live bitstream inspection, silent *Bus-Off* injection, in-band collisions, and unit tests.
+- [**Credits and License**](#credits-and-license): upstream acknowledgments, academic citations, and MIT license.
+
+---
+
+## Considered Badges
+
+The targeted artifact evaluation badges are: **Available**, **Functional**, **Sustainable**, and **Reproducible**.
+
+---
+
+## Basic Information & Dependencies
+
+### Hardware & Operating System
+
+| Component | Tested Specification |
+| :--- | :--- |
+| **OS** | Ubuntu 22.04 LTS / Debian GNU/Linux 13 (Trixie) |
+| **CPU / RAM** | Intel Core i5-1135G7 (4C/8T) / 16 GB RAM |
+| **GPU** | Vulkan-capable GPU (Intel Iris Xe integrated or NVIDIA discrete GPU) |
+| **Storage** | $\ge 27\text{ GB}$ free (CARLA 0.9.15 requires ~27 GB; Rust + Python modules require ~150 MB) |
+
+### Software Dependencies
+
+| Dependency | Version | Purpose |
+| :--- | :--- | :--- |
+| **Rust / Cargo** | $\ge 1.75$ (`rustc`, `cargo`) | Compiles `can_phy_bridge` and `inspect_phy_frame` in `phy-emulator/` |
+| **conda / Miniconda** | any | Manages the `n4s_env` Python 3.9 environment |
+| **CARLA** | 0.9.15 | Autonomous driving simulator server and Python API (`carla`) |
+| **cantools / python-can** | see `requirements.txt` | DBC parsing and SocketCAN communication |
+| **can-utils** | Linux package | `vcan` kernel module, `candump`, `cansend`, and `cangw` |
+| **libvulkan1 / mesa-vulkan-drivers** | Linux packages | Vulkan runtime required by CARLA Unreal Engine 4 |
+
+---
+
+## Installation
+
+### 1. Install System, Python, and CARLA Dependencies
+
+If this is a fresh setup, run the baseline installation script once to install `can-utils`, Vulkan libraries, Miniconda (`n4s_env` with Python 3.9), Python packages, and CARLA 0.9.15:
+
+```bash
+./0_install_dependencies.sh
+```
+
+### 2. Build the Rust Physical Layer Emulator
+
+Compile the physical bridge (`can_phy_bridge`) and frame inspector (`inspect_phy_frame`) in release mode:
+
+```bash
+cd phy-emulator
+cargo build --release
+cd ..
+```
+
+The compiled binaries will be available at:
+- `./phy-emulator/target/release/can_phy_bridge`
+- `./phy-emulator/target/release/inspect_phy_frame`
+
+---
+
+## How to Run
+
+### Step 1: Configure Virtual SocketCAN Interfaces
+
+Load the `vcan` kernel module, bring up `vcan0` and `vcan1`, and flush any kernel-level `cangw` forwarding rules so that traffic between `vcan1` and `vcan0` is exclusively arbitrated by the physical bridge:
+
+```bash
+sudo modprobe vcan
+sudo ip link add dev vcan0 type vcan 2>/dev/null || true
+sudo ip link add dev vcan1 type vcan 2>/dev/null || true
+sudo ip link set up vcan0
+sudo ip link set up vcan1
+sudo cangw -F
+```
+
+### Step 2: Launch the Integrated Environment (3 Terminals)
+
+Open three terminals in the root directory of `yes-carla-can`:
+
+- **Terminal 1 — Physical Layer Bridge (`500 kbps`):**
+  ```bash
+  ./phy-emulator/target/release/can_phy_bridge vcan0 vcan1 500000
+  ```
+
+- **Terminal 2 — CARLA Simulator & Vehicle Client:**
+  ```bash
+  ./1_up_environment.sh
+  ```
+  *(Alternatively, to launch the CARLA server and client manually inside `n4s_env`:)*
+  ```bash
+  ./carla-0-9-15/CarlaUE4.sh -RenderOffScreen -quality_level=Low &
+  conda run --no-capture-output -n n4s_env python3 CARLA_client_module.py
+  ```
+
+- **Terminal 3 — Physical Layer Intrusion Detection System (`phy_error_detector.py`):**
+  ```bash
+  conda run --no-capture-output -n n4s_env python3 defense/phy_error_detector.py --export2csv
+  ```
+  Metrics and anomaly alerts are displayed in real time and saved under `logs/phy_ids_metrics_<timestamp>.csv`.
+
+### Step 3: Clean Teardown
+
+When finished, stop the bridge (`Ctrl+C` in Terminals 1 and 3) and tear down the CARLA environment cleanly:
+
+```bash
+./2_down_environment.sh
+```
+
+---
+
+## Validation Tools and Experiments
+
+### Experiment #1 — Static and Live Physical Bitstream Inspection
+
+Use `inspect_phy_frame` to decode the exact ISO 11898-1 bit-level structure (`SOF`, arbitration bits, dynamic `stuff bits`, `CRC-15`, `CRC delimiter`, `ACK`, and `EOF`) of any CAN frame, either statically or by sniffing live traffic on `vcan0`:
+
+```bash
+# Static inspection of a THROTTLE frame (ID 0x600, payload 80 00 00 00)
+./phy-emulator/target/release/inspect_phy_frame 0x600 80 00 00 00
+
+# Live inspection of frames matching ID 0x600 on vcan0
+./phy-emulator/target/release/inspect_phy_frame --live vcan0 0x600
+```
+
+### Experiment #2 — Silent *Bus-Off* Attack via Physical Fault Injection (`0x7FF`)
+
+Unlike conventional spoofing attacks that transmit forged CAN IDs, a physical *Bus-Off* attack injects dominant bits (`0`) over recessive bits (`1`) transmitted by a victim ECU (e.g., `THROTTLE` on ID `0x600`), forcing the victim's Transmit Error Counter (`TEC`) past $127$ (`Error Passive`) and above $255$ (`Bus-Off`).
+
+Send an out-of-band fault-injection command on `vcan1` using reserved ID `0x7FF`:
+
+```bash
+# Enable=0x01, Target ID=0x0600 (06 00), Start Bit=16 (0x10), Bit Count=16 (0x10)
+cansend vcan1 7FF#01.06.00.10.10
+```
+
+**Expected behavior:**
+1. **`can_phy_bridge` (Terminal 1):** Detects dominant-over-recessive collisions on ID `0x600`, increments `TEC` by $+8$ per error, emits SocketCAN `CAN_ERR_FLAG` frames (`0x2000000C` $\rightarrow$ `0x20000040`), and transitions the victim node into `Bus-Off` before scheduling recovery after $128 \times 11$ recessive bits (`0x20000100`).
+2. **`phy_error_detector.py` (Terminal 3):** Flags the physical bit-error burst, records the exact collision bit offset, logs the `TEC` escalation to `Bus-Off`, and raises a **Silence Timeout** alert for `0x600` while the victim ECU is disconnected from the bus.
+
+To disable fault injection and restore normal operation:
+
+```bash
+cansend vcan1 7FF#00.06.00.00.00
+```
+
+### Experiment #3 — In-Band Spoofing & *Wired-AND* Arbitration (`vcan1` $\rightarrow$ `vcan0`)
+
+Execute native attacks from `cyberattacks_module.py` targeting `vcan1` (or bridged through `can_phy_bridge`) to observe bit-level priority arbitration against legitimate CARLA vehicle frames:
+
+```bash
+# Hand brake spoofing attack (ID 0x604)
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature hand_brake --period 0.001
+
+# Fuzzy attack across random CAN IDs
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature fuzzy --period 0.05
+```
+
+### Experiment #4 — Automated Unit Tests (Rust & Python)
+
+Run both the Rust physical-layer unit tests (`frame_codec`, `virtual_bus`, `TEC`/`REC` state transitions) and the Python DBC/encoding test suite:
+
+```bash
+# 1. Rust physical layer tests
+cd phy-emulator && cargo test && cd ..
+
+# 2. Python DBC & encoding tests
+conda run --no-capture-output -n n4s_env python3 -m pytest tests/ -v
+```
+
+---
+
+## Credits and License
+
+### Credits & Upstream Attribution
+
+- **Base Platform (*Yes, CARLA CAN*):** Originally created by **Luigi Luz** and collaborators, accepted at the *Salão de Ferramentas* of the *Simpósio Brasileiro de Redes de Computadores e Sistemas Distribuídos (SBRC) 2026*. Full upstream documentation is available in [`docs/README_UPSTREAM.md`](docs/README_UPSTREAM.md).
+- **ISO 11898-1 Physical Layer Emulator & Physical IDS Extension:** Developed as a research extension to enable bit-accurate physical-layer fault confinement, *Bus-Off* attack emulation, and physical-layer intrusion detection on top of *Yes, CARLA CAN*.
+
+### License
+
+This project is licensed under the **MIT License**.
+
+```text
+MIT License
+
+Copyright (c) 2025 Luigi Luz (Yes, CARLA CAN)
+Copyright (c) 2026 Physical Layer & IDS Extension Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
