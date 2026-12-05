@@ -47,6 +47,10 @@ fn main() {
     // Filtro anti-eco para quadros do atacante encaminhados de vcan1 -> vcan0
     let mut injected_echo_filter: VecDeque<(u32, u8, [u8; 8])> = VecDeque::with_capacity(64);
 
+    // Controle de persistência do estado Bus-Off enquanto o jammer 0x7FF estiver armado
+    let mut attack_armed = false;
+    let mut vehicle_in_bus_off = false;
+
     let tick_interval = Duration::from_millis(1);
     let bits_per_tick = ((bitrate as f64) * 0.001).round() as usize;
 
@@ -75,6 +79,11 @@ fn main() {
                 continue;
             }
 
+            // Se a ECU do veículo está isolada em Bus-Off enquanto o ataque está ativo, não enfileira novos quadros
+            if vehicle_in_bus_off && attack_armed {
+                continue;
+            }
+
             if let Some(logical) = RawCanSocket::to_logical(&raw) {
                 bus.nodes[vehicle_ecu_idx].enqueue_frame(logical);
             }
@@ -90,6 +99,7 @@ fn main() {
                     let inject_count = logical.data[4] as usize;
 
                     if enable {
+                        attack_armed = true;
                         bus.nodes[attacker_ecu_idx].behavior = NodeBehavior::BusOffAttacker {
                             target_id,
                             inject_from_bit: inject_from,
@@ -100,8 +110,19 @@ fn main() {
                             target_id, inject_from, inject_count
                         );
                     } else {
+                        attack_armed = false;
                         bus.nodes[attacker_ecu_idx].behavior = NodeBehavior::Standard;
                         println!("[PHY-CTRL] Modo de injeção DESARMADO.");
+
+                        if vehicle_in_bus_off {
+                            vehicle_in_bus_off = false;
+                            let err_frame = RawCanSocket::build_restarted_frame();
+                            let _ = sock_main.write_raw(&err_frame);
+                            send_diagnostic_telemetry(&sock_main, 3, 0, 0);
+                            println!(
+                                "[PHY-INFO] CARLA_Vehicle_ECU recuperada de Bus-Off após desarme (128x11 bits recessivos)."
+                            );
+                        }
                     }
                 } else {
                     // Quadros dos scripts nativos de ataque do Yes, CARLA CAN (spoofing, fuzzing, DoS)
@@ -140,6 +161,9 @@ fn main() {
                     new_state,
                     ..
                 } => {
+                    if vehicle_in_bus_off && attack_armed {
+                        continue;
+                    }
                     let is_passive = new_state == ErrorState::ErrorPassive;
                     let err_frame = RawCanSocket::build_bit_error_frame(bit_index, new_tec, is_passive);
                     let _ = sock_main.write_raw(&err_frame);
@@ -150,22 +174,28 @@ fn main() {
                     );
                 }
                 BusEvent::NodeEnteredBusOff { node, tec } => {
-                    let err_frame = RawCanSocket::build_bus_off_frame();
-                    let _ = sock_main.write_raw(&err_frame);
-                    send_diagnostic_telemetry(&sock_main, 2, 0, tec);
-                    println!(
-                        "[PHY-CRIT] {} entrou em BUS-OFF (TEC={})!",
-                        node, tec
-                    );
+                    if !vehicle_in_bus_off {
+                        vehicle_in_bus_off = true;
+                        let err_frame = RawCanSocket::build_bus_off_frame();
+                        let _ = sock_main.write_raw(&err_frame);
+                        send_diagnostic_telemetry(&sock_main, 2, 0, tec);
+                        println!(
+                            "[PHY-CRIT] {} entrou em BUS-OFF (TEC={})!",
+                            node, tec
+                        );
+                    }
                 }
                 BusEvent::NodeRecoveredBusOff { node } => {
-                    let err_frame = RawCanSocket::build_restarted_frame();
-                    let _ = sock_main.write_raw(&err_frame);
-                    send_diagnostic_telemetry(&sock_main, 3, 0, 0);
-                    println!(
-                        "[PHY-INFO] {} recuperado de Bus-Off (128x11 bits recessivos).",
-                        node
-                    );
+                    if !attack_armed && vehicle_in_bus_off {
+                        vehicle_in_bus_off = false;
+                        let err_frame = RawCanSocket::build_restarted_frame();
+                        let _ = sock_main.write_raw(&err_frame);
+                        send_diagnostic_telemetry(&sock_main, 3, 0, 0);
+                        println!(
+                            "[PHY-INFO] {} recuperado de Bus-Off (128x11 bits recessivos).",
+                            node
+                        );
+                    }
                 }
                 _ => {}
             }

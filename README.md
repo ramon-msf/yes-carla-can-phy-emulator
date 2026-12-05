@@ -320,3 +320,119 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+---
+
+## Ataque *Bus-Off* na Camada Física (ISO 11898-1)
+
+Esta seção documenta o embasamento teórico, as adaptações arquiteturais realizadas no ambiente **Yes, CARLA CAN**, o procedimento passo a passo para reprodução controlada do ataque *Bus-Off* silencioso (*out-of-band*) e os comportamentos observáveis no barramento, no simulador veicular e no sistema de detecção de intrusão (IDS).
+
+---
+
+### 1. Conceito e Fundamentação Bibliográfica
+
+Diferentemente de ataques lógicos tradicionais (*spoofing*, *fuzzing* ou inundação DoS), o **ataque *Bus-Off*** explora diretamente o mecanismo determinístico de confinamento de falhas especificado na norma **ISO 11898-1** para desconectar eletricamente uma Unidade de Controle Eletrônico (ECU) legítima sem necessidade de injetar quadros forjados completos.
+
+> **Referência Principal:**  
+> CHO, Kyong-Tak; SHIN, Kang G. *Error Handling of In-vehicle Networks Makes Them Vulnerable*. In: **Proceedings of the 2016 ACM SIGSAC Conference on Computer and Communications Security (CCS '16)**. Vienna, Austria: ACM, 2016. p. 1044–1055. DOI: `10.1145/2976749.2978302`.
+
+#### Mecanismo Físico (*Wired-AND* e Confinamento de Falhas)
+1. **Dominância Elétrica:** Na camada física CAN, o barramento opera em lógica *wired-AND*, onde o bit **Dominante (`0`)** prevalece sobre o bit **Recessivo (`1`)**.
+2. **Detecção de *Bit Error*:** Todo nó transmissor monitora o estado elétrico do barramento enquanto envia cada bit. Se uma ECU transmite um bit recessivo (`1`) após a fase de arbitragem (nos campos *Control*, *Data* ou *CRC*), mas lê um bit dominante (`0`), ela detecta um **Bit Error** e incrementa seu Contador de Erros de Transmissão em 8 unidades (`TEC += 8`).
+3. **Escalada de Estados ISO 11898-1:**
+   * **`Error Active` (`TEC <= 127`):** Estado normal; ao detectar erro, a ECU transmite uma *Active Error Flag* (6 bits dominantes) e retransmite o quadro.
+   * **`Error Passive` (`128 <= TEC <= 255`):** Após 16 colisões consecutivas, a ECU passa a emitir *Passive Error Flags* (6 bits recessivos), perdendo a capacidade de interromper o barramento.
+   * **`Bus-Off` (`TEC > 255`):** Após 32 colisões consecutivas, o controlador CAN isola-se elétrica e logicamente do barramento, cessando toda transmissão e recepção de mensagens.
+4. **Recuperação Normativa:** Conforme a ISO 11898-1, uma ECU em estado *Bus-Off* só retorna ao estado `Error Active` (`TEC = 0`) após observar **128 ocorrências de 11 bits recessivos consecutivos** no barramento, condicionadas à cessação da interferência física.
+
+---
+
+### 2. Adaptações Realizadas no Código do *Yes, CARLA CAN*
+
+Como o driver virtual `vcan` do kernel Linux opera exclusivamente no nível lógico de quadros (abstraindo bits individuais, *bit stuffing*, `CRC-15` e contadores `TEC`/`REC`), foram implementadas duas extensões integradas para viabilizar a reprodução fiel do fenômeno físico e seu impacto no simulador CARLA:
+
+#### A. Ponte de Camada Física e Plano de Controle *Out-of-Band* (`phy-emulator/src/bin/can_phy_bridge.rs`)
+* **Emulação Bit a Bit (`vcan0` $\leftrightarrow$ `vcan1`):** A ponte serializa os quadros de controle do veículo (`0x600`–`0x60F`) segundo o enquadramento físico ISO 11898-1 e executa a arbitragem *wired-AND* em tempo real.
+* **Gatilho de Injeção Física (`ATTACK_CTRL_ID = 0x7FF`):** Como o SocketCAN não permite que processos de usuário transmitam pulsos dominantes parciais no meio de um quadro de outra ECU, o ID `0x7FF` em `vcan1` atua como plano de controle *out-of-band* para configurar o circuito virtual de interferência (`NodeBehavior::BusOffAttacker`), sem vazar quadros de dados para `vcan0`.
+* **Persistência de Estado e Proteção de Memória:** Enquanto o gatilho `0x7FF` permanece armado (`enable = 1`) e a ECU atinge `Bus-Off`, a ponte mantém o estado de isolamento (`vehicle_in_bus_off`) e bloqueia a auto-recuperação prematura até o desarme explícito (`enable = 0`). Além disso, orçamentos de leitura (`read_budget`) e filtro de faixa de IDs evitam saturação de fila por rajadas de telemetria de sensores.
+
+#### B. Consciência de Estado *Bus-Off* no Controlador CAN (`can_network/network.py`)
+* **Modelagem da ECU Central de Controle:** No *Yes, CARLA CAN*, o módulo `vehicle_controls_module.py` concentra os sinais de condução (`THROTTLE`, `STEER`, `BRAKE`, `HAND_BRAKE`, `REVERSE`, `GEAR`, etc.) em uma única instância de `CAN_Network`, representando uma **ECU Central de Chassi / Gateway**.
+* **Reação aos *Error Frames* SocketCAN:** O método `recv_msg()` foi estendido para interpretar quadros de erro nativos (`is_error_frame = True`):
+  * Ao receber `CAN_ERR_BUSOFF` (`0x00000040`), o controlador ativa `self.bus_off = True` e reinicia `self.recvd_controls = carla.VehicleControl()` para o estado neutro.
+  * Ao receber `CAN_ERR_RESTARTED` (`0x00000100`), o controlador restaura `self.bus_off = False`, retomando a operação normal.
+* **Isolamento Genérico de Transmissão (`_safe_send`):** Todos os métodos `send_*` (atuadores e sensores) foram roteados por `_safe_send()`, garantindo que qualquer tentativa de transmissão seja bloqueada enquanto `self.bus_off` estiver ativo, além de drenar filas pendentes em nós puramente transmissores (`_drain_sender_rx_queue`).
+
+---
+
+### 3. Implementação e Anatomia do Comando de Ataque
+
+O ataque *out-of-band* é controlado por meio de um quadro de 5 bytes enviado para `vcan1` com ID `0x7FF`:
+
+```text
+cansend vcan1 7FF#<ENABLE>.<TARGET_ID_HI>.<TARGET_ID_LO>.<START_BIT>.<BIT_COUNT>
+```
+
+| Campo | Tamanho | Exemplo (`7FF#01.06.00.10.10`) | Descrição Técnica |
+| :--- | :--- | :--- | :--- |
+| **`CAN ID`** | 11 bits | `0x7FF` | Canal de controle *out-of-band* interceptado pela `can_phy_bridge`. |
+| **`Byte 0`** | 1 byte | `0x01` / `0x00` | `0x01` **arma** o detector/jammer físico; `0x00` **desarma** e libera a recuperação. |
+| **`Bytes 1–2`** | 2 bytes | `0x06 0x00` | ID da mensagem da ECU vítima em *big-endian* (`0x0600` = `THROTTLE` no `carla.dbc`). |
+| **`Byte 3`** | 1 byte | `0x10` (`16`) | Posição inicial do bit (`start_bit`) no quadro serializado após a arbitragem. |
+| **`Byte 4`** | 1 byte | `0x10` (`16`) | Janela de bits consecutivos (`bit_count`) forçados para nível dominante (`0`). |
+
+> **Nota:** Como quadros CAN não possuem endereço de origem, o atacante sincroniza o pulso dominante pelo **ID da mensagem (`0x0600`)**. Ao corromper repetidamente esse quadro, toda a ECU transmissora (`CARLA_Vehicle_ECU` / `vehicle_controls_module.py`) sofre a escalada normativa de `TEC` até entrar em *Bus-Off*.
+
+---
+
+### 4. Como Executar o Experimento (Passo a Passo)
+
+#### Pré-requisitos
+Certifique-se de que o binário Rust esteja compilado e que não existam regras de roteamento direto do kernel entre `vcan0` e `vcan1`:
+```bash
+(cd phy-emulator && cargo build --release)
+sudo cangw -F
+```
+
+#### Passo 1: Subir o Ambiente CARLA (Terminal 1)
+Inicie o simulador e os clientes CAN do *Yes, CARLA CAN*:
+```bash
+./1_up_environment.sh
+```
+Aguarde a abertura da janela de controle do veículo (`vehicle_controls_module.py`) e pressione **`W`** para confirmar que o veículo acelera normalmente no CARLA.
+
+#### Passo 2: Iniciar a Ponte de Camada Física (Terminal 2)
+```bash
+./phy-emulator/target/release/can_phy_bridge vcan0 vcan1 500000
+```
+
+#### Passo 3: Iniciar o IDS e o Monitoramento Bruto (Terminais 3 e 4)
+```bash
+# Terminal 3: IDS de Camada Física com exportação de métricas CSV
+python3 defense/phy_error_detector.py --export2csv
+
+# Terminal 4: Monitoramento SocketCAN exibindo Error Frames (-e)
+candump -t d -e vcan0
+```
+
+#### Passo 4: Armar o Ataque *Bus-Off* contra `THROTTLE` (`0x600`) (Terminal 5)
+Mantenha a tecla **`W`** pressionada na janela de controle do veículo e dispare o gatilho físico:
+```bash
+cansend vcan1 7FF#01.06.00.10.10
+```
+
+#### Passo 5: Desarmar o Ataque e Validar a Recuperação
+Após observar o isolamento completo da ECU, desarme o ataque para permitir a contagem dos $128 \times 11$ bits recessivos:
+```bash
+cansend vcan1 7FF#00.00.00.00.00
+```
+
+---
+
+### 5. O Que Observar Durante o Experimento
+
+| Componente | Comportamento Sob Ataque (`7FF#01.06.00.10.10`) | Comportamento Após Desarme (`7FF#00.00.00.00.00`) |
+| :--- | :--- | :--- |
+| **`can_phy_bridge` (Rust)** | Exibe 32 eventos `[PHY-ERR] BitError` com `TEC` subindo de `8` até `256`, seguidos de `[PHY-CRIT] CARLA_Vehicle_ECU entrou em BUS-OFF (TEC=256)!`. | Exibe `[PHY-CTRL] Modo de injeção DESARMADO` e `[PHY-INFO] CARLA_Vehicle_ECU recuperada de Bus-Off`. |
+| **`candump -e vcan0`** | Registra a rajada de *Error Frames* `2000000C` (*Bit Error*) culminando em `20000040` (*Bus-Off*) e a **cessação imediata** dos quadros periódicos da ECU (`600#`–`607#`). | Emite o quadro `20000100` (*Controller Restarted*) e restaura o fluxo periódico normal dos quadros DBC. |
+| **`phy_error_detector.py` (IDS)** | Dispara alertas de surto de falhas físicas indicando a posição exata do bit colidido, alerta crítico de estado `BUS-OFF` e alerta secundário de *Silence Timeout* para os IDs periódicos silenciados. | Registra a recuperação normativa da ECU e exporta toda a série temporal para `logs/phy_ids_metrics_*.csv`. |
+| **Simulador CARLA** | Mesmo com a tecla `W` pressionada, o veículo **perde imediatamente a resposta aos comandos** (`throttle` e controles retornam ao neutro) devido ao isolamento elétrico do controlador CAN. | O veículo volta a responder imediatamente aos comandos de teclado no simulador. |

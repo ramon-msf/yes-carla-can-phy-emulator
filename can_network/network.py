@@ -7,6 +7,10 @@ VCAN_CHANNEL = "vcan0"
 VCAN_ATTACKER_CHANNEL = "vcan1"
 CAN_INTERFACE = "socketcan"
 
+# Flags padrão de classe de erro do SocketCAN (linux/can/error.h)
+CAN_ERR_BUSOFF = 0x00000040
+CAN_ERR_RESTARTED = 0x00000100
+
 
 class CAN_Network(object):
     """Interface to the virtual CAN bus backed by a DBC message schema."""
@@ -20,10 +24,33 @@ class CAN_Network(object):
         )
         self.recvd_controls = carla.VehicleControl()
         self.db, self.cycle_times = load_and_validate(dbc_path)
+        self.bus_off = False
+        self._is_receiver = False
 
     # ------------------------------------------------------------------
-    # Internal helper
+    # Internal helpers
     # ------------------------------------------------------------------
+
+    def _drain_sender_rx_queue(self):
+        """Drena a fila de recepção em nós puramente transmissores (ex: vehicle_controls_module)
+        evitando acúmulo de memória e detectando frames de erro Bus-Off / Restarted."""
+        if self._is_receiver:
+            return
+        msg = self.bus.recv(timeout=0)
+        while msg is not None:
+            if getattr(msg, "is_error_frame", False):
+                if msg.arbitration_id & CAN_ERR_BUSOFF:
+                    self.bus_off = True
+                elif msg.arbitration_id & CAN_ERR_RESTARTED:
+                    self.bus_off = False
+            msg = self.bus.recv(timeout=0)
+
+    def _safe_send(self, msg: can.Message):
+        """Envia o quadro apenas se o controlador CAN não estiver isolado em Bus-Off."""
+        self._drain_sender_rx_queue()
+        if self.bus_off:
+            return
+        self.bus.send(msg)
 
     def _build_msg(self, message_name, value) -> can.Message:
         """Encode a single-signal CAN message from the DBC and return a can.Message ready to send."""
@@ -59,42 +86,42 @@ class CAN_Network(object):
         )
 
     # ------------------------------------------------------------------
-    # Senders
+    # Senders (genéricos para todas as ECUs/mensagens)
     # ------------------------------------------------------------------
 
     def send_switch_door_state_msg(self):
-        self.bus.send(self._build_msg("DOORS", True))
+        self._safe_send(self._build_msg("DOORS", True))
 
     def send_current_lights_msg(self, lights):
         dbc_msg = self.db.get_message_by_name("GENERAL_LIGHTS")
         lights_int = int(lights)
         signal_dict = {sig: int(bool(lights_int & flag)) for sig, flag in LIGHT_SIGNALS.items()}
-        self.bus.send(can.Message(
+        self._safe_send(can.Message(
             arbitration_id=dbc_msg.frame_id,
             data=dbc_msg.encode(signal_dict),
             is_extended_id=dbc_msg.is_extended_frame,
         ))
 
     def send_throttle_msg(self, controls):
-        self.bus.send(self._build_msg("THROTTLE", int(controls.throttle * 255)))
+        self._safe_send(self._build_msg("THROTTLE", int(controls.throttle * 255)))
 
     def send_steer_msg(self, controls):
-        self.bus.send(self._build_msg("STEER", int((controls.steer + 1) / 2 * 255)))
+        self._safe_send(self._build_msg("STEER", int((controls.steer + 1) / 2 * 255)))
 
     def send_brake_msg(self, controls):
-        self.bus.send(self._build_msg("BRAKE", int(controls.brake * 255)))
+        self._safe_send(self._build_msg("BRAKE", int(controls.brake * 255)))
 
     def send_hand_brake_msg(self, controls):
-        self.bus.send(self._build_msg("HAND_BRAKE", int(controls.hand_brake)))
+        self._safe_send(self._build_msg("HAND_BRAKE", int(controls.hand_brake)))
 
     def send_reverse_msg(self, controls):
-        self.bus.send(self._build_msg("REVERSE", int(controls.reverse)))
+        self._safe_send(self._build_msg("REVERSE", int(controls.reverse)))
 
     def send_manual_transmission_msg(self, controls):
-        self.bus.send(self._build_msg("MANUAL_TRANSMISSION", int(controls.manual_gear_shift)))
+        self._safe_send(self._build_msg("MANUAL_TRANSMISSION", int(controls.manual_gear_shift)))
 
     def send_gear_msg(self, controls):
-        self.bus.send(self._build_msg("GEAR", int(controls.gear)))
+        self._safe_send(self._build_msg("GEAR", int(controls.gear)))
 
     def send_autopilot_msg(self, controls):
         # controls.autopilot is not a standard VehicleControl field;
@@ -106,42 +133,42 @@ class CAN_Network(object):
     # ------------------------------------------------------------------
 
     def send_gnss_msg(self, lat, lon):
-        self.bus.send(self._build_sensor_msg("GNSS", {
+        self._safe_send(self._build_sensor_msg("GNSS", {
             "GNSS_LAT_signal": lat,
             "GNSS_LON_signal": lon,
         }))
 
     def send_collision_msg(self, intensity):
-        self.bus.send(self._build_sensor_msg("COLLISION", {
+        self._safe_send(self._build_sensor_msg("COLLISION", {
             "COLLISION_INTENSITY_signal": min(intensity, 6553.5),
         }))
 
     def send_lane_invasion_msg(self, bitmask):
-        self.bus.send(self._build_sensor_msg("LANE_INVASION", {
+        self._safe_send(self._build_sensor_msg("LANE_INVASION", {
             "LANE_INVASION_TYPE_signal": bitmask,
         }))
 
     def send_imu_accel_msg(self, x, y, z):
-        self.bus.send(self._build_sensor_msg("IMU_ACCEL", {
+        self._safe_send(self._build_sensor_msg("IMU_ACCEL", {
             "IMU_ACCEL_X_signal": x,
             "IMU_ACCEL_Y_signal": y,
             "IMU_ACCEL_Z_signal": z,
         }))
 
     def send_imu_gyro_msg(self, x, y, z):
-        self.bus.send(self._build_sensor_msg("IMU_GYRO", {
+        self._safe_send(self._build_sensor_msg("IMU_GYRO", {
             "IMU_GYRO_X_signal": x,
             "IMU_GYRO_Y_signal": y,
             "IMU_GYRO_Z_signal": z,
         }))
 
     def send_imu_compass_msg(self, compass):
-        self.bus.send(self._build_sensor_msg("IMU_COMPASS", {
+        self._safe_send(self._build_sensor_msg("IMU_COMPASS", {
             "IMU_COMPASS_signal": compass,
         }))
 
     def send_radar_target_msg(self, velocity, azimuth, altitude, depth):
-        self.bus.send(self._build_sensor_msg("RADAR_TARGET", {
+        self._safe_send(self._build_sensor_msg("RADAR_TARGET", {
             "RADAR_VEL_signal":   velocity,
             "RADAR_AZI_signal":   azimuth,
             "RADAR_ALT_signal":   altitude,
@@ -168,14 +195,25 @@ class CAN_Network(object):
 
     def recv_msg(self):
         """Read all pending CAN frames and update recvd_controls accordingly."""
+        self._is_receiver = True
         try:
             recv_msg = self.bus.recv(timeout=0)
         except can.CanOperationError:
             return self.recvd_controls
         while recv_msg is not None:
-            if getattr(recv_msg, "is_error_frame", False) or recv_msg.arbitration_id in (0x7FE, 0x7FF):
+            if getattr(recv_msg, "is_error_frame", False):
+                if recv_msg.arbitration_id & CAN_ERR_BUSOFF:
+                    self.bus_off = True
+                    self.recvd_controls = carla.VehicleControl()
+                elif recv_msg.arbitration_id & CAN_ERR_RESTARTED:
+                    self.bus_off = False
                 recv_msg = self.bus.recv(timeout=0)
                 continue
+
+            if self.bus_off or recv_msg.arbitration_id in (0x7FE, 0x7FF):
+                recv_msg = self.bus.recv(timeout=0)
+                continue
+
             data = self.db.decode_message(recv_msg.arbitration_id, recv_msg.data)
 
             try:

@@ -101,7 +101,8 @@ def game_loop(args):
         while True:
             if args.sync:
                 sim_world.tick()
-            clock.tick_busy_loop(60)
+            #clock.tick_busy_loop(60)
+            clock.tick(60)
             if controller.parse_events(client, world, clock, args.sync, can_bus):
                 return
             world.tick(clock)
